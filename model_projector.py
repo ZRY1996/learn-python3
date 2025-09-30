@@ -135,6 +135,7 @@ class ModelProjector:
     def compare_projection_regions(self, current_regions, previous_regions):
         """
         比较当前投影区域与前一次投影区域，找出新增的区域
+        基于区域连通性判断：如果当前层的区域与上一层的任何区域都不连通，则为新增区域
         
         参数:
             current_regions: 当前投影的区域坐标列表
@@ -143,38 +144,85 @@ class ModelProjector:
         返回:
             新增区域的坐标列表
         """
-        if previous_regions is None:
+        if previous_regions is None or len(previous_regions) == 0:
             return current_regions
         
         new_regions = []
         
-        # 简化的区域比较：比较区域数量和大致位置
-        # 这里使用区域中心点来判断是否为新增区域
-        def get_region_center(region):
-            if not region:
-                return None
-            x_coords = [p[0] for p in region]
-            y_coords = [p[1] for p in region]
-            return [sum(x_coords) / len(x_coords), sum(y_coords) / len(y_coords)]
-        
-        def regions_similar(region1, region2, threshold=0.1):
-            center1 = get_region_center(region1)
-            center2 = get_region_center(region2)
-            if center1 is None or center2 is None:
+        def regions_connected(current_region, previous_region, threshold=0.1):
+            """
+            判断两个区域是否连通
+            通过检查区域边界点之间的最小距离来判断连通性
+            如果最小距离小于阈值，认为两个区域是连通的
+            """
+            if not current_region or not previous_region:
                 return False
             
-            distance = ((center1[0] - center2[0])**2 + (center1[1] - center2[1])**2)**0.5
-            return distance < threshold
+            # 计算两个区域之间的最小距离
+            min_distance = float('inf')
+            
+            for curr_point in current_region:
+                for prev_point in previous_region:
+                    distance = ((curr_point[0] - prev_point[0])**2 + 
+                              (curr_point[1] - prev_point[1])**2)**0.5
+                    min_distance = min(min_distance, distance)
+                    
+                    # 如果找到了足够近的点，可以提前退出
+                    if min_distance < threshold:
+                        return True
+            
+            return min_distance < threshold
         
-        # 检查每个当前区域是否在之前的区域中存在
+        def region_overlaps_with_previous(current_region, previous_region, overlap_threshold=0.05):
+            """
+            检查当前区域是否与前一个区域有重叠
+            通过计算区域边界框的重叠来判断
+            """
+            if not current_region or not previous_region:
+                return False
+            
+            # 计算当前区域的边界框
+            curr_x_coords = [p[0] for p in current_region]
+            curr_y_coords = [p[1] for p in current_region]
+            curr_x_min, curr_x_max = min(curr_x_coords), max(curr_x_coords)
+            curr_y_min, curr_y_max = min(curr_y_coords), max(curr_y_coords)
+            
+            # 计算前一个区域的边界框
+            prev_x_coords = [p[0] for p in previous_region]
+            prev_y_coords = [p[1] for p in previous_region]
+            prev_x_min, prev_x_max = min(prev_x_coords), max(prev_x_coords)
+            prev_y_min, prev_y_max = min(prev_y_coords), max(prev_y_coords)
+            
+            # 检查边界框是否重叠
+            x_overlap = max(0, min(curr_x_max, prev_x_max) - max(curr_x_min, prev_x_min))
+            y_overlap = max(0, min(curr_y_max, prev_y_max) - max(curr_y_min, prev_y_min))
+            
+            # 计算重叠面积
+            overlap_area = x_overlap * y_overlap
+            
+            # 计算当前区域的面积（简化计算）
+            curr_area = (curr_x_max - curr_x_min) * (curr_y_max - curr_y_min)
+            
+            # 如果重叠面积占当前区域面积的比例超过阈值，认为有连通性
+            if curr_area > 0:
+                overlap_ratio = overlap_area / curr_area
+                return overlap_ratio > overlap_threshold
+            
+            return False
+        
+        # 检查每个当前区域是否与上一层的任何区域连通
         for current_region in current_regions:
-            is_new = True
+            is_connected_to_previous = False
+            
+            # 检查当前区域是否与上一层的任何区域连通
             for previous_region in previous_regions:
-                if regions_similar(current_region, previous_region):
-                    is_new = False
+                if (regions_connected(current_region, previous_region) or 
+                    region_overlaps_with_previous(current_region, previous_region)):
+                    is_connected_to_previous = True
                     break
             
-            if is_new:
+            # 如果当前区域与上一层的所有区域都不连通，则为新增区域（局部最低点）
+            if not is_connected_to_previous:
                 new_regions.append(current_region)
         
         return new_regions
