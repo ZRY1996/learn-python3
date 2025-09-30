@@ -4,7 +4,11 @@
 """
 3D模型投影工具 - 将3D模型在不同Z高度投影到XOY平面
 支持STL、PLY和OBJ格式的3D模型
-计算每次投影中的连通域数量
+功能特性：
+- 按指定距离间隔进行投影（默认0.05mm）
+- 检测相邻投影间的区域变化
+- 输出新增区域的详细坐标信息
+- 计算每次投影中的连通域数量
 """
 
 import os
@@ -16,18 +20,21 @@ from vtk.util.numpy_support import vtk_to_numpy
 
 
 class ModelProjector:
-    def __init__(self, input_file, output_dir="./projections"):
+    def __init__(self, input_file, output_dir="./projections", projection_interval=0.05):
         """
         初始化模型投影器
         
         参数:
             input_file: 输入的3D模型文件路径 (STL, PLY, OBJ格式)
             output_dir: 输出投影图像的目录
+            projection_interval: 投影间隔距离，单位mm (默认: 0.05mm)
         """
         self.input_file = input_file
         self.output_dir = output_dir
+        self.projection_interval = projection_interval
         self.model = None
         self.bounds = None
+        self.previous_projection_regions = None
         
         # 创建输出目录
         if not os.path.exists(output_dir):
@@ -60,7 +67,7 @@ class ModelProjector:
     def get_projection_heights(self):
         """
         计算投影的Z高度位置
-        从Z轴最低点开始，每隔模型高度的五分之一生成一个投影
+        从Z轴最低点开始，每隔指定间隔距离生成一个投影
         
         返回:
             包含投影高度的列表
@@ -69,11 +76,108 @@ class ModelProjector:
         z_max = self.bounds[5]
         z_height = z_max - z_min
         
-        # 计算6个投影位置（包括最低点和最高点）
-        heights = [z_min + (i * z_height / 5) for i in range(6)]
+        # 根据投影间隔计算投影位置
+        num_projections = int(z_height / self.projection_interval) + 1
+        heights = [z_min + (i * self.projection_interval) for i in range(num_projections)]
         
-        print(f"将在以下Z高度生成投影: {[f'{h:.2f}' for h in heights]}")
+        # 确保包含最高点
+        if heights[-1] < z_max:
+            heights.append(z_max)
+        
+        print(f"投影间隔: {self.projection_interval}mm")
+        print(f"将生成 {len(heights)} 个投影，Z高度范围: {z_min:.3f} 到 {z_max:.3f}")
         return heights
+    
+    def extract_projection_regions(self, cut_poly):
+        """
+        从切割后的多边形数据中提取连通区域的坐标
+        
+        参数:
+            cut_poly: VTK切割后的多边形数据
+            
+        返回:
+            包含各个连通区域坐标的列表
+        """
+        regions = []
+        
+        # 使用连通性过滤器分离各个连通区域
+        connectivity_filter = vtk.vtkPolyDataConnectivityFilter()
+        connectivity_filter.SetInputData(cut_poly)
+        connectivity_filter.SetExtractionModeToSpecifiedRegions()
+        
+        # 首先获取总的连通区域数量
+        connectivity_filter.SetExtractionModeToAllRegions()
+        connectivity_filter.Update()
+        num_regions = connectivity_filter.GetNumberOfExtractedRegions()
+        
+        # 逐个提取每个连通区域的坐标
+        for region_id in range(num_regions):
+            connectivity_filter.SetExtractionModeToSpecifiedRegions()
+            connectivity_filter.InitializeSpecifiedRegionList()
+            connectivity_filter.AddSpecifiedRegion(region_id)
+            connectivity_filter.Update()
+            
+            region_poly = connectivity_filter.GetOutput()
+            points = region_poly.GetPoints()
+            
+            if points and points.GetNumberOfPoints() > 0:
+                # 提取点坐标
+                region_coords = []
+                for i in range(points.GetNumberOfPoints()):
+                    point = points.GetPoint(i)
+                    region_coords.append([point[0], point[1]])  # 只保留X,Y坐标
+                
+                if region_coords:
+                    regions.append(region_coords)
+        
+        return regions
+    
+    def compare_projection_regions(self, current_regions, previous_regions):
+        """
+        比较当前投影区域与前一次投影区域，找出新增的区域
+        
+        参数:
+            current_regions: 当前投影的区域坐标列表
+            previous_regions: 前一次投影的区域坐标列表
+            
+        返回:
+            新增区域的坐标列表
+        """
+        if previous_regions is None:
+            return current_regions
+        
+        new_regions = []
+        
+        # 简化的区域比较：比较区域数量和大致位置
+        # 这里使用区域中心点来判断是否为新增区域
+        def get_region_center(region):
+            if not region:
+                return None
+            x_coords = [p[0] for p in region]
+            y_coords = [p[1] for p in region]
+            return [sum(x_coords) / len(x_coords), sum(y_coords) / len(y_coords)]
+        
+        def regions_similar(region1, region2, threshold=0.1):
+            center1 = get_region_center(region1)
+            center2 = get_region_center(region2)
+            if center1 is None or center2 is None:
+                return False
+            
+            distance = ((center1[0] - center2[0])**2 + (center1[1] - center2[1])**2)**0.5
+            return distance < threshold
+        
+        # 检查每个当前区域是否在之前的区域中存在
+        for current_region in current_regions:
+            is_new = True
+            for previous_region in previous_regions:
+                if regions_similar(current_region, previous_region):
+                    is_new = False
+                    break
+            
+            if is_new:
+                new_regions.append(current_region)
+        
+        return new_regions
     
     def create_projection(self, z_height, index):
         """
@@ -84,7 +188,7 @@ class ModelProjector:
             index: 投影索引（用于文件命名）
             
         返回:
-            保存的图像文件路径
+            元组: (保存的图像文件路径, 投影区域坐标列表)
         """
         print(f"正在生成Z={z_height:.2f}处的投影...")
         
@@ -102,6 +206,37 @@ class ModelProjector:
         # 提取切割结果
         cut_poly = cutter.GetOutput()
         
+        # 提取投影区域坐标
+        current_regions = self.extract_projection_regions(cut_poly)
+        
+        # 比较与前一次投影的区域变化
+        new_regions = self.compare_projection_regions(current_regions, self.previous_projection_regions)
+        
+        # 输出区域信息
+        print(f"Z={z_height:.3f}处的投影包含 {len(current_regions)} 个连通域")
+        
+        if new_regions:
+            print(f"发现 {len(new_regions)} 个新增区域:")
+            for i, region in enumerate(new_regions):
+                print(f"  新增区域 {i+1}: {len(region)} 个坐标点")
+                # 输出区域的边界坐标
+                if region:
+                    x_coords = [p[0] for p in region]
+                    y_coords = [p[1] for p in region]
+                    x_min, x_max = min(x_coords), max(x_coords)
+                    y_min, y_max = min(y_coords), max(y_coords)
+                    print(f"    边界: X[{x_min:.3f}, {x_max:.3f}], Y[{y_min:.3f}, {y_max:.3f}]")
+                    
+                    # 输出详细坐标（前几个点作为示例）
+                    sample_coords = region[:min(5, len(region))]
+                    coords_str = ", ".join([f"({p[0]:.3f}, {p[1]:.3f})" for p in sample_coords])
+                    if len(region) > 5:
+                        coords_str += f" ... (共{len(region)}个点)"
+                    print(f"    坐标: {coords_str}")
+        
+        # 更新前一次投影区域
+        self.previous_projection_regions = current_regions
+        
         # 计算连通域数量 - 使用PolyDataConnectivityFilter处理面片
         # 首先将线段转换为面片
         surface_filter = vtk.vtkContourTriangulator()
@@ -113,10 +248,6 @@ class ModelProjector:
         connectivity_filter.SetInputConnection(surface_filter.GetOutputPort())
         connectivity_filter.SetExtractionModeToAllRegions()
         connectivity_filter.Update()
-        
-        # 获取连通域数量
-        num_regions = connectivity_filter.GetNumberOfExtractedRegions()
-        print(f"Z={z_height:.2f}处的投影包含 {num_regions} 个连通域")
         
         # 创建投影渲染器
         renderer = vtk.vtkRenderer()
@@ -177,11 +308,11 @@ class ModelProjector:
         writer.Write()
         
         print(f"投影已保存: {output_file}")
-        return output_file
+        return output_file, current_regions
     
     def generate_all_projections(self):
         """
-        生成所有投影图像
+        生成所有投影图像并检测区域变化
         
         返回:
             保存的图像文件路径列表
@@ -189,10 +320,16 @@ class ModelProjector:
         heights = self.get_projection_heights()
         output_files = []
         
+        print("\n开始生成投影并检测区域变化...")
+        print("=" * 60)
+        
         for i, height in enumerate(heights):
-            output_file = self.create_projection(height, i)
+            print(f"\n处理投影 {i+1}/{len(heights)}:")
+            output_file, regions = self.create_projection(height, i)
             output_files.append(output_file)
             
+        print("=" * 60)
+        print("所有投影生成完成！")
         return output_files
 
 
@@ -202,12 +339,14 @@ def main():
     parser.add_argument('input_file', help='输入的3D模型文件路径 (STL, PLY, OBJ格式)')
     parser.add_argument('--output-dir', '-o', default='./projections', 
                         help='输出投影图像的目录 (默认: ./projections)')
+    parser.add_argument('--interval', '-i', type=float, default=0.05,
+                        help='投影间隔距离，单位mm (默认: 0.05mm)')
     
     args = parser.parse_args()
     
     try:
         # 创建模型投影器并生成投影
-        projector = ModelProjector(args.input_file, args.output_dir)
+        projector = ModelProjector(args.input_file, args.output_dir, args.interval)
         output_files = projector.generate_all_projections()
         
         print(f"\n成功生成 {len(output_files)} 个投影图像:")
