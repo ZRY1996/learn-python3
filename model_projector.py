@@ -6,8 +6,8 @@
 支持STL、PLY和OBJ格式的3D模型
 功能特性：
 - 按指定距离间隔进行投影（默认0.05mm）
-- 检测相邻投影间的区域变化
-- 输出新增区域的详细坐标信息
+- 基于连通性检测局部最低点：如果当前层的区域与上一层的所有区域都不连通，则为局部最低点
+- 输出局部最低点区域的详细坐标信息
 - 计算每次投影中的连通域数量
 """
 
@@ -134,90 +134,80 @@ class ModelProjector:
     
     def compare_projection_regions(self, current_regions, previous_regions):
         """
-        比较当前投影区域与前一次投影区域，找出新增的区域
-        基于区域连通性判断：如果当前层的区域与上一层的任何区域都不连通，则为新增区域
+        比较当前投影区域与前一次投影区域，找出新增的区域（局部最低点）
+        
+        逻辑：按遍历顺序，如果当前层的区域与上一层的某个区域连通，
+        则当前层的这个区域不是新增区域；如果当前层出现了与上一层
+        所有区域都不连通的区域，则这个区域是新增区域（局部最低点）
         
         参数:
             current_regions: 当前投影的区域坐标列表
             previous_regions: 前一次投影的区域坐标列表
             
         返回:
-            新增区域的坐标列表
+            新增区域的坐标列表（局部最低点）
         """
+        # 如果没有前一层，所有当前区域都是新增的（第一层的所有区域都是最低点）
         if previous_regions is None or len(previous_regions) == 0:
             return current_regions
         
         new_regions = []
         
-        def regions_connected(current_region, previous_region, threshold=0.1):
+        def regions_connected(current_region, previous_region):
             """
             判断两个区域是否连通
-            通过检查区域边界点之间的最小距离来判断连通性
-            如果最小距离小于阈值，认为两个区域是连通的
+            使用边界框重叠 + 最近点距离的组合判断方法
             """
             if not current_region or not previous_region:
                 return False
             
-            # 计算两个区域之间的最小距离
-            min_distance = float('inf')
-            
-            for curr_point in current_region:
-                for prev_point in previous_region:
-                    distance = ((curr_point[0] - prev_point[0])**2 + 
-                              (curr_point[1] - prev_point[1])**2)**0.5
-                    min_distance = min(min_distance, distance)
-                    
-                    # 如果找到了足够近的点，可以提前退出
-                    if min_distance < threshold:
-                        return True
-            
-            return min_distance < threshold
-        
-        def region_overlaps_with_previous(current_region, previous_region, overlap_threshold=0.05):
-            """
-            检查当前区域是否与前一个区域有重叠
-            通过计算区域边界框的重叠来判断
-            """
-            if not current_region or not previous_region:
-                return False
-            
-            # 计算当前区域的边界框
+            # 1. 首先检查边界框是否重叠
             curr_x_coords = [p[0] for p in current_region]
             curr_y_coords = [p[1] for p in current_region]
             curr_x_min, curr_x_max = min(curr_x_coords), max(curr_x_coords)
             curr_y_min, curr_y_max = min(curr_y_coords), max(curr_y_coords)
             
-            # 计算前一个区域的边界框
             prev_x_coords = [p[0] for p in previous_region]
             prev_y_coords = [p[1] for p in previous_region]
             prev_x_min, prev_x_max = min(prev_x_coords), max(prev_x_coords)
             prev_y_min, prev_y_max = min(prev_y_coords), max(prev_y_coords)
             
-            # 检查边界框是否重叠
-            x_overlap = max(0, min(curr_x_max, prev_x_max) - max(curr_x_min, prev_x_min))
-            y_overlap = max(0, min(curr_y_max, prev_y_max) - max(curr_y_min, prev_y_min))
+            # 检查边界框是否有重叠
+            x_overlap = not (curr_x_max < prev_x_min or prev_x_max < curr_x_min)
+            y_overlap = not (curr_y_max < prev_y_min or prev_y_max < curr_y_min)
             
-            # 计算重叠面积
-            overlap_area = x_overlap * y_overlap
+            if not (x_overlap and y_overlap):
+                return False
             
-            # 计算当前区域的面积（简化计算）
-            curr_area = (curr_x_max - curr_x_min) * (curr_y_max - curr_y_min)
+            # 2. 如果边界框重叠，进一步检查最近点距离
+            # 计算两个区域之间的最小距离
+            min_distance = float('inf')
             
-            # 如果重叠面积占当前区域面积的比例超过阈值，认为有连通性
-            if curr_area > 0:
-                overlap_ratio = overlap_area / curr_area
-                return overlap_ratio > overlap_threshold
+            # 为了提高效率，只检查部分点（或者所有点，如果区域不大）
+            sample_size = min(20, len(current_region), len(previous_region))
+            curr_sample = current_region[::max(1, len(current_region)//sample_size)]
+            prev_sample = previous_region[::max(1, len(previous_region)//sample_size)]
             
-            return False
+            for curr_point in curr_sample:
+                for prev_point in prev_sample:
+                    distance = ((curr_point[0] - prev_point[0])**2 + 
+                              (curr_point[1] - prev_point[1])**2)**0.5
+                    min_distance = min(min_distance, distance)
+                    
+                    # 如果距离足够小，认为连通（阈值可以根据投影间隔调整）
+                    if min_distance < self.projection_interval * 2:
+                        return True
+            
+            # 如果最小距离小于投影间隔的2倍，认为连通
+            return min_distance < self.projection_interval * 2
         
-        # 检查每个当前区域是否与上一层的任何区域连通
-        for current_region in current_regions:
+        # 遍历当前层的每个区域
+        for i, current_region in enumerate(current_regions):
             is_connected_to_previous = False
             
             # 检查当前区域是否与上一层的任何区域连通
-            for previous_region in previous_regions:
-                if (regions_connected(current_region, previous_region) or 
-                    region_overlaps_with_previous(current_region, previous_region)):
+            for j, previous_region in enumerate(previous_regions):
+                if regions_connected(current_region, previous_region):
                     is_connected_to_previous = True
                     break
             
@@ -264,9 +254,9 @@ class ModelProjector:
         print(f"Z={z_height:.3f}处的投影包含 {len(current_regions)} 个连通域")
         
         if new_regions:
-            print(f"发现 {len(new_regions)} 个新增区域:")
+            print(f"发现 {len(new_regions)} 个新增区域（局部最低点）:")
             for i, region in enumerate(new_regions):
-                print(f"  新增区域 {i+1}: {len(region)} 个坐标点")
+                print(f"  局部最低点区域 {i+1}: {len(region)} 个坐标点")
                 # 输出区域的边界坐标
                 if region:
                     x_coords = [p[0] for p in region]
@@ -281,6 +271,9 @@ class ModelProjector:
                     if len(region) > 5:
                         coords_str += f" ... (共{len(region)}个点)"
                     print(f"    坐标: {coords_str}")
+        else:
+            if self.previous_projection_regions is not None:
+                print("  当前层所有区域都与上一层连通，无新增区域")
         
         # 更新前一次投影区域
         self.previous_projection_regions = current_regions
